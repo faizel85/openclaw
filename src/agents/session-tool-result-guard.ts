@@ -9,9 +9,33 @@ import {
   HARD_MAX_TOOL_RESULT_CHARS,
   truncateToolResultMessage,
 } from "./pi-embedded-runner/tool-result-truncation.js";
+import {
+  isOverloadedErrorMessage,
+  isRateLimitErrorMessage,
+  isServerErrorMessage,
+  isTimeoutErrorMessage,
+} from "./pi-embedded-helpers/failover-matches.js";
 import { createPendingToolCallState } from "./session-tool-result-state.js";
 import { makeMissingToolResult, sanitizeToolCallInputs } from "./session-transcript-repair.js";
 import { extractToolCallsFromAssistant, extractToolResultId } from "./tool-call-id.js";
+
+/**
+ * Returns true if the error message represents a transient API failure that
+ * should NOT be persisted to the session JSONL. Persisting these messages
+ * causes "session poison" — every subsequent turn replays the error,
+ * creating an unrecoverable loop. See: #24378, #30574, #11475, #35220.
+ */
+function isTransientSessionPoisonError(errorMessage: string | undefined): boolean {
+  if (!errorMessage) {
+    return false;
+  }
+  return (
+    isOverloadedErrorMessage(errorMessage) ||
+    isRateLimitErrorMessage(errorMessage) ||
+    isServerErrorMessage(errorMessage) ||
+    isTimeoutErrorMessage(errorMessage)
+  );
+}
 
 const GUARD_TRUNCATION_SUFFIX =
   "\n\n⚠️ [Content truncated during persistence — original exceeded size limit. " +
@@ -251,6 +275,22 @@ export function installSessionToolResultGuard(
     // If new tool calls arrive while older ones are pending, flush the old ones first.
     if (pendingState.shouldFlushBeforeNewToolCalls(toolCalls.length)) {
       flushPendingToolResults();
+    }
+
+    // [NOORGATE PATCH] Prevent transient API errors from being persisted to
+    // session JSONL. Without this filter, overloaded_error / rate_limit / 5xx
+    // responses are written to the transcript and replayed on every subsequent
+    // turn, poisoning the session permanently. The error is still surfaced to
+    // the user via the streaming UI; it is only blocked from JSONL persistence.
+    if (
+      nextRole === "assistant" &&
+      stopReason === "error" &&
+      isTransientSessionPoisonError(
+        (nextMessage as { errorMessage?: string }).errorMessage,
+      )
+    ) {
+      clearPendingToolResults();
+      return undefined;
     }
 
     const finalMessage = applyBeforeWriteHook(persistMessage(nextMessage));
